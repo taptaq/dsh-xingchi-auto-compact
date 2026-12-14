@@ -1,0 +1,228 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { apply, Config, defaultProviders, inject } from './index.js'
+
+const chat = 'xingchiapi', vision = 'xingchiapi-vision'
+const answer = (content = [{ type: 'text', text: 'ok' }]) => ({ role: 'assistant', content })
+const call = id => ({ type: 'tool-call', id, name: 'demo', arguments: '{}' })
+const result = toolCallId => ({ role: 'tool', toolCallId, content: [] })
+const user = n => ({ role: 'user', n })
+
+function sessionWith(n, {system = true, provider = chat, tools = false} = {}) {
+  const surface = { nodes: [], replaceGeneration: 0 }
+  const events = []
+  const route = { provider, model: 'offline' }
+  const state = { value: route, meta: { registered: true } }
+  function add(message, type = message.role + '/message') {
+    const seq = events.length
+    events.push({ seq, message, type }, { seq: seq + 1, type: 'step/end' })
+    surface.nodes.push(seq)
+    return seq
+  }
+  if (system) add({ role: 'system' })
+  for (let i = 0; i < n; i++) {
+    if (tools) {
+      add(answer([call(`a-${i}`), call(`b-${i}`)]))
+      add(result(`b-${i}`)); add(result(`a-${i}`))
+    } else {
+      add(user(i)); add(answer())
+    }
+  }
+  const session = {
+    surface, add, route, events, state,
+    get seq() { return events.length },
+    deriveMessages: () => surface.nodes.map(i => events[i].message).filter(Boolean),
+    deriveEventMessage: e => e.message,
+    readonlyView: () => ({
+      getState: key => key === 'compactionAnsweredRoute' ? state : undefined,
+      readEvents: async (a,b) => events.slice(a,b)
+    }),
+    replace(start, end) {
+      const a = surface.nodes.indexOf(start), b = surface.nodes.indexOf(end)
+      assert.ok(a >= 0 && b >= a)
+      const seq = events.length
+      events.push({seq, message: user('checkpoint'), type: 'user/message'})
+      surface.nodes.splice(a,b-a+1,seq)
+      surface.replaceGeneration++
+    }
+  }
+  return session
+}
+
+function harness(session, impl, providerIds = defaultProviders) {
+  let middleware
+  const calls = [], warnings = [], infos = []
+  const config = { auto: true, modelPolicies: [], summarizationProvider: '' }
+  const ctx = {
+    logger: { warn: s => warnings.push(s), info: s => infos.push(s) },
+    on(key, fn) { assert.equal(key,'agent/pre-step'); middleware = fn },
+    compaction: {
+      constructor: { name: 'BasicCompactionEngine' },
+      config,
+      async compactRegion(start, end, agent, signal) {
+        calls.push({ start, end, agent, signal })
+        if (impl) return impl(start,end,agent,signal)
+        agent.session.replace(start,end)
+      }
+    }
+  }
+  apply(ctx, { providerIds })
+  const run = (provider = chat, next = () => 'ok', signal = new AbortController().signal, current = session) =>
+    middleware({ agent: { session: current }, signal, modelSelection: { provider, model: 'offline' } },next)
+  return {run, calls, warnings, infos, config, engine:ctx.compaction}
+}
+const replies = s => s.deriveMessages().filter(m => m.role === 'assistant').length
+
+test('only the exact provider ids are eligible; unrelated sessions need no history access', async () => {
+  assert.deepEqual(inject,['compaction'])
+  assert.deepEqual(Config({}).providerIds, ['xingchiapi','xingchiapi-vision'])
+  const h = harness(null)
+  for (const id of ['xingchiapi-test','XingchiApi','xingchiapi-vision2','other','',null]) {
+    assert.equal(await h.run(id),'ok')
+  }
+  assert.equal(h.calls.length,0)
+})
+
+test('providerIds accepts exact custom ids and an empty list disables automatic compaction', async () => {
+  const alias = 'my-xingchi-alias'
+  const s = sessionWith(85,{provider:alias}), h = harness(s,undefined,[alias])
+  await h.run(alias)
+  assert.equal(h.calls.length,1)
+  assert.equal(replies(s),20)
+
+  for (const [provider,ids] of [[chat,[alias]],[`${alias}-vision`,[alias]],[chat,[]]]) {
+    const isolated = harness(sessionWith(85),undefined,ids)
+    await isolated.run(provider)
+    assert.equal(isolated.calls.length,0)
+  }
+  assert.throws(() => Config({providerIds:['']}))
+})
+
+for (const provider of [chat,vision]) test(`${provider}: 84 is untouched, 85 preserves system + checkpoint + 20 whole exchanges`, async () => {
+  const s = sessionWith(84,{provider}), h = harness(s)
+  await h.run(provider)
+  assert.equal(h.calls.length,0)
+  s.add(user(84)); s.add(answer())
+  const old = [...s.surface.nodes]
+  let next = 0
+  const signal = new AbortController().signal
+  assert.equal(await h.run(provider,() => ++next,signal),1)
+  assert.equal(next,1)
+  assert.equal(h.calls[0].start,old[1]); assert.equal(h.calls[0].end,old[130])
+  assert.equal(h.calls[0].signal,signal)
+  assert.equal(s.surface.nodes[0],old[0]); assert.deepEqual(s.surface.nodes.slice(2),old.slice(-40))
+  assert.equal(replies(s),20)
+  await h.run(provider); assert.equal(h.calls.length,1)
+  assert.match(h.infos[0],/85 → 20/)
+})
+
+test('one long tool loop, including reversed parallel results, needs no user turns', async () => {
+  const s = sessionWith(85,{system:false,tools:true}), h = harness(s)
+  const old = [...s.surface.nodes]
+  await h.run()
+  assert.equal(h.calls[0].start,0); assert.equal(h.calls[0].end,old[194])
+  assert.deepEqual(s.surface.nodes.slice(1),old.slice(195))
+  assert.equal(replies(s),20)
+})
+
+test('cut moves back before an unfinished tool group, keeping the whole group', async () => {
+  const s = sessionWith(85), h = harness(s)
+  s.events[s.surface.nodes[130]].message = answer([call('open')])
+  s.add(result('open'))
+  await h.run()
+  assert.equal(replies(s),21); assert.equal(s.deriveMessages()[2].n,64)
+})
+
+test('no safe cut, orphaned result or duplicate call id never invokes Basic', async () => {
+  for (const m of [answer([call('open')]),result('orphan'),answer([call('a'),call('a')])]) {
+    const s = sessionWith(85), h = harness(s)
+    s.events[s.surface.nodes[1]].message = m
+    assert.equal(await h.run(),'ok'); assert.equal(h.calls.length,0)
+    assert.match(h.warnings[0],/工具/)
+  }
+})
+
+test('empty projections preserve positional alignment including an empty system head', async () => {
+  const s = sessionWith(86), h = harness(s)
+  const old = [...s.surface.nodes]
+  s.events[0].message = null; s.events[old[2]].message = null
+  await h.run()
+  assert.equal(h.calls[0].start,old[1]); assert.equal(h.calls[0].end,old[132])
+  assert.deepEqual(s.surface.nodes.slice(2),old.slice(-40))
+})
+
+test('restart, manual replacement and nonmonotone checkpoint seq are counted from current surface', async () => {
+  const s = sessionWith(150)
+  s.replace(s.surface.nodes[1],s.surface.nodes[132])
+  const checkpoint = s.surface.nodes[1]
+  assert.ok(checkpoint > s.surface.nodes[2])
+  const first = harness(s); await first.run(); assert.equal(first.calls.length,0)
+  s.add(answer()); const restored = harness(s); await restored.run()
+  assert.equal(restored.calls[0].start,checkpoint); assert.equal(replies(s),20)
+  const fresh = harness(s); await fresh.run(); assert.equal(fresh.calls.length,0)
+})
+
+test('switching channels waits until Basic would summarize on this exact provider', async () => {
+  const s = sessionWith(85,{provider:'previous'}), h = harness(s)
+  await h.run(); s.route.provider = vision; await h.run(); await h.run('other')
+  assert.equal(h.calls.length,0)
+  s.add(answer()); await h.run(vision); assert.equal(h.calls.length,1); assert.equal(replies(s),20)
+})
+
+test('manual-only Basic, unknown route, stale projection and cross-provider overrides do not dispatch', async () => {
+  const s = sessionWith(85), h = harness(s)
+  h.engine.constructor.name = 'CustomEngine'; await h.run(); h.engine.constructor.name = 'BasicCompactionEngine'
+  h.config.auto = false; await h.run(); h.config.auto = true
+  s.state.meta.registered = false; await h.run(); s.state.meta.registered = true
+  s.state.value = null; await h.run(); s.state.value = s.route
+  h.config.summarizationProvider = 'other'; await h.run()
+  h.config.summarizationProvider = ''
+  h.config.modelPolicies = [{...s.route,summarizationProvider:vision}]; await h.run()
+  assert.equal(h.calls.length,0)
+  h.config.modelPolicies[0].model = 'different'; await h.run(); assert.equal(h.calls.length,1)
+})
+
+test('one failed or ineffective attempt per generation, including after new appends; warnings redact errors', async () => {
+  for (const fn of [() => {throw Error('sensitive upstream message')}, () => null]) {
+    const s = sessionWith(85), h = harness(s,fn)
+    assert.equal(await h.run(),'ok'); s.add(answer()); await h.run(); await h.run()
+    assert.equal(h.calls.length,1); assert.equal(h.warnings.length,1)
+    assert.doesNotMatch(h.warnings[0],/sensitive/)
+    s.replace(s.surface.nodes[1],s.surface.nodes[2]); await h.run(); assert.equal(h.calls.length,2)
+  }
+})
+
+test('cancellation before or during compaction propagates without calling next', async () => {
+  const s = sessionWith(85), c = new AbortController(), h = harness(s,() => c.abort())
+  let next = 0
+  for (let i=0; i<2; i++) await assert.rejects(h.run(chat,() => ++next,c.signal),{ name:'AbortError' })
+  assert.equal(h.calls.length,1); assert.equal(h.warnings.length,0); assert.equal(next,0)
+})
+
+test('reentrant middleware cannot request a second summary; a different session is independent', async () => {
+  const s = sessionWith(85), other = sessionWith(85)
+  const h = harness(s,async (a,b,agent) => {
+    if (agent.session === s) {
+      await h.run(); await h.run(chat,undefined,undefined,other)
+    }
+    agent.session.replace(a,b)
+  })
+  await h.run(); assert.equal(h.calls.length,2); assert.equal(replies(s),20); assert.equal(replies(other),20)
+})
+
+test('downstream failure is not swallowed, retried or mistaken for compaction failure', async () => {
+  const s = sessionWith(85), h = harness(s)
+  let n = 0
+  await assert.rejects(h.run(chat,async () => { n++; throw Error('downstream') }),/downstream/)
+  assert.equal(n,1); assert.equal(h.warnings.length,0); assert.equal(h.calls.length,1)
+})
+
+test('catch-up for long histories bounds the prefix and calls, then stops below threshold', async () => {
+  for (const [initial, remaining, calls] of [[105,20,1],[170,20,2],[340,85,3]]) {
+    const s = sessionWith(initial), h = harness(s)
+    await h.run()
+    assert.equal(h.calls.length,calls); assert.equal(replies(s),remaining)
+    assert.equal(h.calls[0].end,340)
+    assert.equal(h.warnings.length,Number(remaining >= 85))
+  }
+})

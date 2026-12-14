@@ -1,0 +1,7 @@
+- insert:
+    - id: xingchi-auto-compact
+      name: dsh-xingchi-auto-compact
+      config:
+        providerIds:
+          - xingchiapi
+          - xingchiapi-vision

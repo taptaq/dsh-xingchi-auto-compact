@@ -1,0 +1,1 @@
+{"meta":{"title":"Xingchi 自动压缩","description":"默认匹配 xingchiapi 和 xingchiapi-vision；可在 providerIds 配置中添加适配器的精确 provider ID。有效模型回复达到 85 轮时调用 Basic 摘要并保留最近至少 20 轮。只在 Basic 摘要渠道与当前请求渠道一致时触发。摘要可能计费，无法保证重置服务端计数。"}}

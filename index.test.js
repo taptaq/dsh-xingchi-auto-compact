@@ -75,7 +75,7 @@ const replies = s => s.deriveMessages().filter(m => m.role === 'assistant').leng
 
 test('only the exact provider ids are eligible; unrelated sessions need no history access', async () => {
   assert.deepEqual(inject,['compaction'])
-  assert.deepEqual(Config({}).providerIds, ['xingchiapi','xingchiapi-vision'])
+  assert.deepEqual(Config({}).providerIds, ['xingchiapi','xingchiapi-vision','openminds'])
   const h = harness(null)
   for (const id of ['xingchiapi-test','XingchiApi','xingchiapi-vision2','other','',null]) {
     assert.equal(await h.run(id),'ok')
@@ -98,7 +98,7 @@ test('providerIds accepts exact custom ids and an empty list disables automatic 
   assert.throws(() => Config({providerIds:['']}))
 })
 
-for (const provider of [chat,vision]) test(`${provider}: 84 is untouched, 85 preserves system + checkpoint + 20 whole exchanges`, async () => {
+for (const provider of [chat,vision,'openminds']) test(`${provider}: 84 is untouched, 85 preserves system + checkpoint + 20 whole exchanges`, async () => {
   const s = sessionWith(84,{provider}), h = harness(s)
   await h.run(provider)
   assert.equal(h.calls.length,0)
@@ -162,11 +162,12 @@ test('restart, manual replacement and nonmonotone checkpoint seq are counted fro
   const fresh = harness(s); await fresh.run(); assert.equal(fresh.calls.length,0)
 })
 
-test('switching channels waits until Basic would summarize on this exact provider', async () => {
+test('switching channels still compacts with Basic default route of the last answer', async () => {
   const s = sessionWith(85,{provider:'previous'}), h = harness(s)
-  await h.run(); s.route.provider = vision; await h.run(); await h.run('other')
-  assert.equal(h.calls.length,0)
-  s.add(answer()); await h.run(vision); assert.equal(h.calls.length,1); assert.equal(replies(s),20)
+  await h.run(vision)
+  assert.equal(h.calls.length,1)
+  assert.equal(replies(s),20)
+  assert.equal(h.warnings.length,0)
 })
 
 test('manual-only Basic, unknown route, stale projection and cross-provider overrides do not dispatch', async () => {
@@ -180,6 +181,17 @@ test('manual-only Basic, unknown route, stale projection and cross-provider over
   h.config.modelPolicies = [{...s.route,summarizationProvider:vision}]; await h.run()
   assert.equal(h.calls.length,0)
   h.config.modelPolicies[0].model = 'different'; await h.run(); assert.equal(h.calls.length,1)
+})
+
+test('explicit Basic summary provider must match the Xingchi provider', async () => {
+  const s = sessionWith(85,{provider:'previous'}), h = harness(s)
+  h.config.summarizationProvider = 'other'
+  await h.run(vision)
+  assert.equal(h.calls.length,0)
+  h.config.summarizationProvider = vision
+  await h.run(vision)
+  assert.equal(h.calls.length,1)
+  assert.equal(replies(s),20)
 })
 
 test('one failed or ineffective attempt per generation, including after new appends; warnings redact errors', async () => {
@@ -215,6 +227,39 @@ test('downstream failure is not swallowed, retried or mistaken for compaction fa
   let n = 0
   await assert.rejects(h.run(chat,async () => { n++; throw Error('downstream') }),/downstream/)
   assert.equal(n,1); assert.equal(h.warnings.length,0); assert.equal(h.calls.length,1)
+})
+
+test('summary retry is scoped to selected agents, cancellable and removed on dispose', async () => {
+  const s = sessionWith(2), agent = {session:s}, controller = new AbortController()
+  const calls = [], hooks = []
+  let dispose, failure = Error('TLS (ECONNRESET)')
+  const engine = {constructor:{name:'BasicCompactionEngine'},config:{auto:true,modelPolicies:[],summarizationProvider:''},
+    async summarize(input, owner) {
+      calls.push(owner)
+      if (failure) throw failure
+      return 'ok'
+    }}
+  const original = engine.summarize
+  apply({compaction:engine,logger:{warn(){}},effect(fn){dispose=fn()},on(key,fn,prepend){prepend ? hooks.unshift(fn) : hooks.push(fn)}},Config({}))
+  const request = () => engine.summarize({},agent,controller.signal)
+  const run = (provider, next=request) => hooks.reduceRight((rest,hook)=>()=>hook({agent,modelSelection:{provider},signal:controller.signal},rest),next)()
+  await assert.rejects(run('other'),/ECONNRESET/)
+  assert.equal(calls.length,1)
+  await assert.rejects(run('openminds'),/ECONNRESET/)
+  assert.equal(calls.length,3)
+  failure = Error('invalid request')
+  await assert.rejects(run('openminds'),/invalid request/)
+  assert.equal(calls.length,4)
+  failure = Object.assign(Error('timeout'),{code:'ETIMEDOUT'})
+  await assert.rejects(run('openminds',async()=>{
+    await assert.rejects(engine.summarize({}, {session:sessionWith(1)},controller.signal),/timeout/)
+    const pending = request()
+    setTimeout(()=>controller.abort(),10)
+    return pending
+  }),{name:'AbortError'})
+  assert.equal(calls.length,6)
+  dispose()
+  assert.equal(engine.summarize,original)
 })
 
 test('catch-up for long histories bounds the prefix and calls, then stops below threshold', async () => {

@@ -1,8 +1,14 @@
 import z from '@deepseek-ai/schemastery'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { setTimeout as delay } from 'node:timers/promises'
 
 export const inject = ['compaction']
-export const defaultProviders = Object.freeze(['xingchiapi', 'xingchiapi-vision'])
-export const Config = z.object({ providerIds: z.array(z.string().min(1)).default([...defaultProviders]) })
+export const defaultProviders = Object.freeze(['xingchiapi', 'xingchiapi-vision', 'openminds'])
+export const Config = z.object({
+  providerIds: z.array(z.string().min(1)).default([...defaultProviders]),
+  fallbackProvider: z.string().default(''),
+  fallbackModel: z.string().default('')
+})
 const trigger = 85, retain = 20, maxPrefix = 85, maxPasses = 3
 
 async function inspect(session) {
@@ -47,7 +53,7 @@ function select({ nodes, messages, replies }) {
 }
 
 // Pinned to Basic's resolved configuration and answered-route projection.
-function sameProvider(engine, session, provider) {
+function canSummarize(engine, session, provider) {
   const state = session.readonlyView().getState('compactionAnsweredRoute')
   if (!state?.meta?.registered || state.error || state.meta.error) return false
   const route = state.value
@@ -55,7 +61,65 @@ function sameProvider(engine, session, provider) {
   const config = engine.config
   const policy = config.modelPolicies.find(p => p.provider === route.provider && p.model === route.model)
   const override = policy?.summarizationProvider ?? config.summarizationProvider
-  return (override === '' ? route.provider : override) === provider
+  // Basic defaults to the last answering model even during a switch.
+  return override === '' || override === provider
+}
+
+function transient(error) {
+  for (let i = 0; error && i < 5; i++, error = error.cause) {
+    if (error.name === 'AbortError' || error.status >= 400) return false
+    if (error.name === 'TimeoutError' || /\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT|UND_ERR_SOCKET)\b/i.test(`${error.code} ${error.message}`)) return true
+  }
+  return false
+}
+
+function installRecovery(ctx, providers, config, warn) {
+  const engine = ctx.compaction
+  const original = engine.summarize
+  if (engine.constructor?.name !== 'BasicCompactionEngine' || typeof original !== 'function' || !providers.size) return
+  const provider = config?.fallbackProvider?.trim()
+  const model = config?.fallbackModel?.trim()
+  if (!!provider !== !!model) warn('备用渠道和模型须同时填写，已关闭备用摘要')
+  const scope = new AsyncLocalStorage()
+  // Basic registers its model-switch pressure check before the turn counter.
+  ctx.on('agent/pre-step', ({agent, modelSelection}, next) =>
+    scope.run(providers.has(modelSelection?.provider) ? agent : undefined, next), true)
+  ctx.effect(() => {
+    const own = Object.getOwnPropertyDescriptor(engine, 'summarize')
+    async function recover(input, agent, signal) {
+      const run = () => original.call(this, input, agent, signal)
+      if (scope.getStore() !== agent) return run()
+      try { return await run() } catch (error) {
+        signal?.throwIfAborted()
+        if (!transient(error)) throw error
+      }
+      warn('摘要连接中断，稍后重试一次')
+      await delay(500, undefined, {signal})
+      try { return await run() } catch (error) {
+        signal?.throwIfAborted()
+        if (!transient(error) || !provider || !model) throw error
+        const route = agent.session.readonlyView().getState('compactionAnsweredRoute')?.value
+        if (!route?.provider || !route.model) throw error
+        const policy = this.config.modelPolicies.find(p => p.provider === route.provider && p.model === route.model)
+        const primary = policy?.summarizationProvider ?? this.config.summarizationProvider
+        const primaryModel = policy?.summarizationModel ?? this.config.summarizationModel
+        if ((primary || route.provider) === provider && (primaryModel || route.model) === model) throw error
+        // Only this summary sees the fallback. Concurrent agents keep Basic's policy.
+        const local = Object.create(this)
+        Object.defineProperty(local, 'config', {value:{...this.config, modelPolicies:[],
+          maxTokens:policy?.maxTokens ?? this.config.maxTokens, summarizationProvider:provider, summarizationModel:model}})
+        warn('摘要重试失败，使用已配置的备用模型一次')
+        return original.call(local, input, agent, signal)
+      }
+    }
+    engine.summarize = recover
+    return () => {
+      scope.disable()
+      if (engine.summarize !== recover) return
+      if (own) Object.defineProperty(engine, 'summarize', own)
+      else delete engine.summarize
+    }
+  })
 }
 
 export function apply(ctx, config) {
@@ -63,6 +127,7 @@ export function apply(ctx, config) {
   const running = new WeakSet()
   const failed = new WeakMap()
   const warn = text => ctx.logger.warn(`[Xingchi] ${text}`)
+  installRecovery(ctx, providers, config, warn)
   ctx.on('agent/pre-step', async ({ agent, modelSelection, signal }, next) => {
     const provider = modelSelection?.provider
     if (!providers.has(provider)) return next()
@@ -78,8 +143,8 @@ export function apply(ctx, config) {
         for (let pass = 0; pass < maxPasses && snapshot.replies.length >= trigger; pass++) {
           signal.throwIfAborted()
           if (session.seq !== snapshot.seq) break
-          if (!sameProvider(engine, session, provider)) {
-            warn('无法确认摘要与本次请求同渠道，跳过轮数压缩')
+          if (!canSummarize(engine, session, provider)) {
+            warn('摘要路由未知或显式指定了其他渠道，跳过轮数压缩')
             break
           }
           const range = select(snapshot)

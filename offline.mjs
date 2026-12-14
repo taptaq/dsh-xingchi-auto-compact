@@ -95,26 +95,30 @@ try {
   const vision = {...source,provider:'xingchiapi-vision'}
   for (let step=151; step<=215; step++) toolStep(step, vision)
   await run()
-  assert.equal(calls.length,2)
+  assert.equal(calls.length,3)
+  assert.equal(calls[2].provider,vision.provider)
+  assert.equal(s.surface.replaceGeneration,3)
+  console.log('PASS: switching away from the last answer route still compacts via Basic default')
   const runVision = () => ctx.waterfall('agent/pre-step',{agent:{session:s},signal,modelSelection:vision},()=>Promise.resolve('entered'))
+  for (let step=216; step<=280; step++) toolStep(step, vision)
   const before = [...s.surface.nodes]
   fail = true
   assert.equal(await runVision(),'entered')
-  assert.equal(calls.length,3)
-  assert.equal(calls[2].provider,vision.provider)
+  assert.equal(calls.length,4)
+  assert.equal(calls[3].provider,vision.provider)
   assert.deepEqual(s.surface.nodes,before)
   assert.equal(s.snapshotEvents().at(-1).type,'compaction/end')
   assert.match(s.snapshotEvents().at(-1).data.error,/offline injected failure/)
-  toolStep(216,vision)
+  toolStep(281,vision)
   await runVision()
-  assert.equal(calls.length,3)
+  assert.equal(calls.length,4)
   console.log('PASS: no cross-provider summary, failed summary closed, next step did not retry')
 
   fail = false
   s.append('turn/end',{turn:1,reason:{kind:'completed'}})
   await ctx.compaction.compactNow({session:s,runMaintenance:fn=>fn(signal)},signal)
-  assert.equal(calls.length,4)
-  assert.equal(s.surface.replaceGeneration,3)
+  assert.equal(calls.length,5)
+  assert.equal(s.surface.replaceGeneration,4)
   assert.equal(s.deriveMessages()[1].source.kind,'compact-checkpoint')
   console.log('PASS: idle Basic compactNow remains available after a failed automatic attempt')
 
@@ -122,18 +126,18 @@ try {
   contextWindow = 100000
   s.append('turn/start',{turn:2})
   s.append('request/header',{header:{config:vision}})
-  for (const step of [217,218]) {
+  for (const step of [282,283]) {
     const position = {turn:2,step}
     s.append('step/start',position)
-    const content = [{type:'text',text:'x'.repeat(step===217 ? 150000 : 72000)}]
+    const content = [{type:'text',text:'x'.repeat(step===282 ? 150000 : 72000)}]
     append('user/message',llm.createUserMessage({source:{kind:'user'},content}))
     append('assistant/message',{...position,message:llm.createAssistantMessage({source:vision,content:[{type:'text',text:'ok'}]})})
     s.append('step/end',position)
   }
   assert.ok(ctx.tokenMeter.measure(s).totalTokens > 34464)
   await runVision()
-  assert.equal(s.surface.replaceGeneration,4)
-  assert.equal(calls.length,5)
+  assert.equal(s.surface.replaceGeneration,5)
+  assert.equal(calls.length,6)
   assert.ok(ctx.tokenMeter.measure(s).totalTokens < 34464)
   console.log('PASS: native token-pressure compaction still runs below 85 replies')
 } finally {
@@ -141,3 +145,75 @@ try {
   await data?.close()
   await ctx.fiber.dispose()
 }
+
+async function checkSwitchRecovery(resets, enableBackup) {
+  const host = new Context()
+  const target = {provider:'openminds',model:'gpt-6.1-sol'}
+  const backup = {provider:'offline-backup',model:'summary-only'}
+  const routes = []
+  class ResettingLLM extends Offline {
+    async resolveModelInfo(provider) {
+      return {context:{contextWindow:provider===target.provider ? 100000 : 500000}}
+    }
+    async *stream(options) {
+      const {provider,model,purpose} = options
+      assert.equal(purpose,'compaction')
+      routes.push({provider,model})
+      if (provider===source.provider && routes.length<=resets) {
+        throw Object.assign(Error('Connection error: TLS handshake reset (ECONNRESET)'),{code:'ECONNRESET'})
+      }
+      yield {type:'text-delta',index:0,text:'Recovered checkpoint.'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  let storage, leave
+  try {
+    for (const name of ['dsh-session-data-persisted','dsh-session-store','dsh-session-projection','dsh-token-meter']) await host.plugin(mod(name).default)
+    await host.plugin(ResettingLLM)
+    await host.plugin(mod('dsh-compaction-basic').default)
+    await host.plugin(plugin,enableBackup ? {fallbackProvider:backup.provider,fallbackModel:backup.model} : {})
+    storage = await host.sessionData.create(mod('dsh-session').buildSessionHeader('offline-switch'))
+    const s = host.sessions.prepare(storage,{mode:'create'})
+    await storage.flush()
+    leave = host.sessions.enter(s)
+    host.sessions.announce(s)
+    const append = (type,payload) => s.append(type,payload,{surfaceOp:'append'})
+    s.append('turn/start',{turn:1})
+    append('system/message',{message:llm.createSystemMessage('offline')})
+    s.append('request/header',{header:{config:source}})
+    for (const step of [1,2]) {
+      const position = {turn:1,step}
+      s.append('step/start',position)
+      const content = [{type:'text',text:'x'.repeat(step===1 ? 150000 : 72000)}]
+      append('user/message',llm.createUserMessage({source:{kind:'user'},content}))
+      append('assistant/message',{...position,message:llm.createAssistantMessage({source,content:[{type:'text',text:'ok'}]})})
+      s.append('step/end',position)
+    }
+    assert.equal(s.deriveMessages().filter(m=>m.role==='assistant').length,2)
+    assert.ok(host.tokenMeter.measure(s).totalTokens > 34464)
+    const decision = host.waterfall('agent/pre-step',{agent:{session:s},signal,modelSelection:target},async ()=>'entered')
+    if (resets===2 && !enableBackup) {
+      await assert.rejects(decision,{code:'MODEL_SWITCH_COMPACTION_FAILED'})
+      assert.deepEqual(routes,[source,source])
+      assert.equal(s.surface.replaceGeneration,0)
+      console.log('PASS: no implicit backup, failed switch preserves history')
+      return
+    }
+    assert.equal(await decision,'entered')
+    assert.deepEqual(routes,resets===1 ? [source,source] : [source,source,backup])
+    const summaries = s.snapshotEvents().filter(e=>e.type==='compaction/summary')
+    assert.equal(summaries.length,1)
+    const {provider,model} = summaries[0].data
+    assert.deepEqual({provider,model},resets===1 ? source : backup)
+    assert.equal(s.surface.replaceGeneration,1)
+    assert.ok(host.tokenMeter.measure(s).totalTokens < 34464)
+    console.log('PASS: OpenMinds switch recovered via',provider,model)
+  } finally {
+    leave?.()
+    await storage?.close()
+    await host.fiber.dispose()
+  }
+}
+await checkSwitchRecovery(1,true)
+await checkSwitchRecovery(2,true)
+await checkSwitchRecovery(2,false)

@@ -5,3 +5,6 @@
         providerIds:
           - xingchiapi
           - xingchiapi-vision
+          - openminds
+        fallbackProvider: ''
+        fallbackModel: ''

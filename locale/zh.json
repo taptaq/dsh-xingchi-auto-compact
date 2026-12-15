@@ -1,1 +1,1 @@
-{"meta":{"title":"Xingchi 自动压缩","description":"默认支持 xingchiapi、xingchiapi-vision 和 openminds。85 次回复后保留最近至少 20 次。切换模型等步骤前摘要遇到临时断线时原路重试一次。填写 fallbackProvider 和 fallbackModel 后，重试仍断线时会把待摘要历史发送给备用模型一次。摘要可能计费。"}}
+{"meta":{"title":"Xingchi 自动压缩","description":"默认支持 xingchiapi、xingchiapi-vision 和 openminds。85 次回复后保留最近至少 20 次，压缩失败后每新增 5 次回复再试。触顶且历史缩短后，请 DSH 重试当前请求一次。摘要临时故障原路重试一次。填写 fallbackProvider 和 fallbackModel 后，若临时故障持续，会把待摘要历史发送给备用模型一次。切换摘要遇到 403 client_not_allowed 时，改用目标模型重试一次。摘要可能计费。"}}

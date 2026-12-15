@@ -30,6 +30,7 @@ function sessionWith(n, {system = true, provider = chat, tools = false} = {}) {
   }
   const session = {
     surface, add, route, events, state,
+    requestHeader: () => ({config:route}),
     get seq() { return events.length },
     deriveMessages: () => surface.nodes.map(i => events[i].message).filter(Boolean),
     deriveEventMessage: e => e.message,
@@ -50,12 +51,15 @@ function sessionWith(n, {system = true, provider = chat, tools = false} = {}) {
 }
 
 function harness(session, impl, providerIds = defaultProviders) {
-  let middleware
+  let middleware, onError
   const calls = [], warnings = [], infos = []
   const config = { auto: true, modelPolicies: [], summarizationProvider: '' }
   const ctx = {
     logger: { warn: s => warnings.push(s), info: s => infos.push(s) },
-    on(key, fn) { assert.equal(key,'agent/pre-step'); middleware = fn },
+    on(key, fn) {
+      if (key==='agent/request-error') { onError=fn; return }
+      assert.equal(key,'agent/pre-step'); middleware = fn
+    },
     compaction: {
       constructor: { name: 'BasicCompactionEngine' },
       config,
@@ -69,7 +73,9 @@ function harness(session, impl, providerIds = defaultProviders) {
   apply(ctx, { providerIds })
   const run = (provider = chat, next = () => 'ok', signal = new AbortController().signal, current = session) =>
     middleware({ agent: { session: current }, signal, modelSelection: { provider, model: 'offline' } },next)
-  return {run, calls, warnings, infos, config, engine:ctx.compaction}
+  const limit = (overrides={})=>onError({agent:{session},provider:chat,turn:1,step:1,signal:new AbortController().signal,
+    failure:{code:'INVALID_REQUEST',message:'xingchiapi API error (400): {"code":"session_turn_limit_exceeded"}'},...overrides},async()=>'delegated')
+  return {run, limit, calls, warnings, infos, config, engine:ctx.compaction}
 }
 const replies = s => s.deriveMessages().filter(m => m.role === 'assistant').length
 
@@ -194,7 +200,7 @@ test('explicit Basic summary provider must match the Xingchi provider', async ()
   assert.equal(replies(s),20)
 })
 
-test('one failed or ineffective attempt per generation, including after new appends; warnings redact errors', async () => {
+test('failed attempts wait five replies unless history is replaced; warnings redact errors', async () => {
   for (const fn of [() => {throw Error('sensitive upstream message')}, () => null]) {
     const s = sessionWith(85), h = harness(s,fn)
     assert.equal(await h.run(),'ok'); s.add(answer()); await h.run(); await h.run()
@@ -202,6 +208,65 @@ test('one failed or ineffective attempt per generation, including after new appe
     assert.doesNotMatch(h.warnings[0],/sensitive/)
     s.replace(s.surface.nodes[1],s.surface.nodes[2]); await h.run(); assert.equal(h.calls.length,2)
   }
+})
+
+test('resume at 90 and 95 after failures at 85 and 90', async () => {
+  const s = sessionWith(85), attempts = []
+  const h = harness(s,(a,b)=>{
+    attempts.push(replies(s))
+    if (attempts.length < 3) throw Error('upstream_error: Upstream request failed')
+    s.replace(a,b)
+  })
+  for (let n=85;n<=95;n++) {
+    if (n>85) s.add(answer())
+    await h.run(); await h.run()
+  }
+  assert.deepEqual(attempts,[85,90,95])
+  assert.equal(replies(s),20)
+})
+
+test('explicit limit bypasses cooldown only once per step, even with enough history to retry again', async()=>{
+  const s=sessionWith(125), h=harness(s,(a,b)=>{
+    if (h.calls.length===1) throw Error('upstream_error')
+    s.replace(a,b)
+  })
+  await h.run()
+  assert.deepEqual(await h.limit(),{kind:'retry'})
+  assert.equal(replies(s),40)
+  assert.equal(await h.limit(),'delegated')
+  assert.equal(h.calls.length,2)
+  assert.deepEqual(await h.limit({step:2}),{kind:'retry'})
+  assert.equal(replies(s),20)
+  assert.equal(await h.limit({step:3}),'delegated')
+})
+
+test('unrelated errors, unselected providers, unsafe history and aborted requests never retry', async()=>{
+  const s=sessionWith(85), h=harness(s)
+  for(const data of [{failure:{code:'INVALID_REQUEST',message:'bad input'}},{provider:'other'},{signal:AbortSignal.abort()}])
+    assert.equal(await h.limit(data),'delegated')
+  h.config.auto=false
+  assert.equal(await h.limit(),'delegated')
+  assert.equal(h.calls.length,0)
+  for(const impl of [()=>null,()=>{throw Error('bad request')},()=>{s.surface.replaceGeneration++}]) {
+    const fail=harness(s,impl)
+    assert.equal(await fail.limit(),'delegated')
+    assert.equal(await fail.limit(),'delegated')
+    assert.equal(fail.calls.length,1)
+  }
+})
+
+test('a mention of the limit in an unrelated 400 is not a turn-limit error', async () => {
+  const h = harness(sessionWith(85))
+  const failure = {code:'INVALID_REQUEST',message:'HTTP 400: {"code":"bad_field","message":"unknown field session_turn_limit_exceeded"}'}
+  assert.equal(await h.limit({failure}),'delegated')
+  assert.equal(h.calls.length,0)
+})
+
+test('cancellation during emergency compaction preserves the host error path', async () => {
+  const c = new AbortController(), h = harness(sessionWith(85),()=>c.abort())
+  assert.equal(await h.limit({signal:c.signal}),'delegated')
+  assert.equal(h.calls.length,1)
+  assert.equal(h.warnings.length,0)
 })
 
 test('cancellation before or during compaction propagates without calling next', async () => {
@@ -240,7 +305,7 @@ test('summary retry is scoped to selected agents, cancellable and removed on dis
       return 'ok'
     }}
   const original = engine.summarize
-  apply({compaction:engine,logger:{warn(){}},effect(fn){dispose=fn()},on(key,fn,prepend){prepend ? hooks.unshift(fn) : hooks.push(fn)}},Config({}))
+  apply({compaction:engine,logger:{warn(){}},effect(fn){dispose=fn()},on(key,fn,prepend){if(key==='agent/pre-step') prepend ? hooks.unshift(fn) : hooks.push(fn)}},Config({}))
   const request = () => engine.summarize({},agent,controller.signal)
   const run = (provider, next=request) => hooks.reduceRight((rest,hook)=>()=>hook({agent,modelSelection:{provider},signal:controller.signal},rest),next)()
   await assert.rejects(run('other'),/ECONNRESET/)
@@ -260,6 +325,116 @@ test('summary retry is scoped to selected agents, cancellable and removed on dis
   assert.equal(calls.length,6)
   dispose()
   assert.equal(engine.summarize,original)
+})
+
+test('a nested client error takes precedence over an upstream wrapper', async () => {
+  let calls = 0
+  const hooks = [], agent = {session:sessionWith(2)}
+  const engine = {constructor:{name:'BasicCompactionEngine'},config:{auto:true},async summarize(){
+    calls++
+    throw Error('upstream_error: Upstream request failed',{cause:Object.assign(Error('bad request'),{status:400})})
+  }}
+  apply({compaction:engine,logger:{warn(){}},effect(fn){fn()},on(key,fn,prepend){
+    if (key==='agent/pre-step') prepend ? hooks.unshift(fn) : hooks.push(fn)
+  }},Config({}))
+  const signal = new AbortController().signal
+  const run = hooks.reduceRight((rest,hook)=>()=>hook({agent,modelSelection:{provider:chat},signal},rest),()=>engine.summarize({},agent,signal))
+  await assert.rejects(run(),/upstream_error/)
+  assert.equal(calls,1)
+})
+
+test('a client_not_allowed summary gets one target-model retry during a switch', async()=>{
+  const s=sessionWith(2), agent={session:s}, hooks=[], routes=[]
+  const config={auto:true,modelPolicies:[],summarizationProvider:'',summarizationModel:'',maxTokens:512}
+  const engine={constructor:{name:'BasicCompactionEngine'},config,async summarize(){
+    const policy=this.config.modelPolicies.find(p=>p.provider===s.route.provider&&p.model===s.route.model)
+    const route={provider:policy?.summarizationProvider||this.config.summarizationProvider||s.route.provider,
+      model:policy?.summarizationModel||this.config.summarizationModel||s.route.model}
+    routes.push(route)
+    if(routes.length===1) throw Object.assign(Error('xingchiapi API error (403): {"code":"client_not_allowed","type":"permission_error"}'),{status:403})
+    return route
+  }}
+  const original=engine.summarize, disposers=[]
+  apply({compaction:engine,logger:{warn(){}},effect(fn){disposers.push(fn())},on(key,fn,prepend){
+    if(key==='agent/pre-step') prepend?hooks.unshift(fn):hooks.push(fn)
+  }},Config({}))
+  const signal=new AbortController().signal, selection={provider:'openminds',model:'gpt-6.1-sol'}
+  const run=hooks.reduceRight((next,hook)=>()=>hook({agent,modelSelection:selection,signal},next),()=>engine.summarize({},agent,signal))
+  assert.deepEqual(await run(),selection)
+  assert.deepEqual(routes,[s.route,selection])
+  assert.equal(engine.config,config)
+  assert.deepEqual(config.modelPolicies,[])
+  for(const dispose of disposers) dispose()
+  assert.equal(engine.summarize,original)
+})
+
+test('switch fallback follows Basic default routing and requires a valid route switch', async()=>{
+  for(const kind of ['ordinary-403','global-summary','same-route','unregistered-route','target-policy','answered-route-differs-from-header']) {
+    const s=sessionWith(2), agent={session:s}, hooks=[], routes=[], warnings=[]
+    if(kind==='unregistered-route') s.state.meta.registered=false
+    if(kind==='answered-route-differs-from-header') s.state.value={provider:'answered-provider',model:'answered-model'}
+    const config={auto:true,modelPolicies:[],summarizationProvider:kind==='global-summary'?'trusted-summary':'',
+      summarizationModel:kind==='global-summary'?'approved-model':'',maxTokens:512}
+    if(kind==='target-policy') config.modelPolicies.push({provider:'openminds',model:'gpt-6.1-sol',
+      summarizationProvider:'trusted-summary',summarizationModel:'approved-model'})
+    const engine={constructor:{name:'BasicCompactionEngine'},config,async summarize(){
+      const answered=s.state.value
+      const summaryRoute=answered?.provider&&answered?.model?answered:s.route
+      const policy=this.config.modelPolicies.find(p=>p.provider===summaryRoute.provider&&p.model===summaryRoute.model)
+      routes.push(policy?.summarizationProvider||this.config.summarizationProvider||summaryRoute.provider)
+      const message=kind==='ordinary-403'?'xingchiapi API error (403): {"code":"invalid_api_key"}':
+        'xingchiapi API error (403): {"code":"client_not_allowed"}'
+      throw Object.assign(Error(message),{status:403})
+    }}
+    apply({compaction:engine,logger:{warn(message){warnings.push(message)}},effect(fn){fn()},on(key,fn,prepend){if(key==='agent/pre-step')prepend?hooks.unshift(fn):hooks.push(fn)}},Config({}))
+    const agentSignal=new AbortController().signal
+    const selection=kind==='same-route'?s.route:{provider:'openminds',model:'gpt-6.1-sol'}
+    const run=hooks.reduceRight((next,hook)=>()=>hook({agent,modelSelection:selection,signal:agentSignal},next),()=>engine.summarize({},agent,agentSignal))
+    await assert.rejects(run(),/403/)
+    if(kind==='answered-route-differs-from-header') {
+      assert.equal(routes.length,2,warnings.join('; '))
+      assert.deepEqual(routes,[s.state.value.provider,selection.provider],warnings.join('; '))
+    } else {
+      assert.equal(routes.length,1)
+      assert.equal(routes[0],kind==='global-summary'?'trusted-summary':s.route.provider)
+    }
+  }
+})
+
+test('Basic pressure adapts only the failing default budget, without changing shared policy', async () => {
+  const agent = {session:sessionWith(2)}, signal = new AbortController().signal
+  const hooks = [], disposers = [], target = {provider:'openminds',model:'gpt-6.1-sol'}
+  const config = {auto:true,headroomTokens:65536,retainRatio:0.16,thresholdRatio:0.8,modelPolicies:[]}
+  const key = 'openminds/gpt-6.1-sol'
+  const conflict = Object.assign(Error(`BasicCompactionConfig: ${key} retainTokens (11520) must be less than threshold tokens 6464`),{targetKey:key})
+  const seen = []
+  const engine = {constructor:{name:'BasicCompactionEngine'},config,async summarize(){},
+    async compactPressure(owner,header,abort,strict) {
+      assert.equal(owner,agent); assert.equal(abort,signal); assert.equal(strict,true)
+      const policy = this.config.modelPolicies.find(p=>p.provider===target.provider && p.model===target.model)
+      seen.push(policy?.headroomTokens ?? this.config.headroomTokens)
+      if (seen.at(-1)===65536) throw conflict
+      assert.equal(this.config.retainRatio,0.16)
+      assert.equal(this.config.maxTokens,config.maxTokens)
+      return 'checked'
+    }}
+  const original = engine.compactPressure
+  apply({compaction:engine,logger:{warn(){}},effect(fn){disposers.push(fn())},on(key,fn,prepend){
+    if (key==='agent/pre-step' && prepend) hooks.push(fn)
+  }},Config({}))
+  const run = (provider=target.provider)=>hooks[0]({agent,modelSelection:{provider},signal},()=>engine.compactPressure(agent,{config:target},signal,true))
+  await assert.rejects(run('other'),e=>e===conflict)
+  assert.equal(await run(),'checked')
+  assert.deepEqual(seen,[65536,65536,14400])
+  assert.deepEqual(config.modelPolicies,[])
+  config.modelPolicies.push({...target,retainTokens:11520})
+  await assert.rejects(run(),e=>e===conflict)
+  config.modelPolicies=[]
+  conflict.message='no safe compaction range'
+  await assert.rejects(run(),e=>e===conflict)
+  assert.equal(seen.length,5)
+  for (const dispose of disposers) dispose()
+  assert.equal(engine.compactPressure,original)
 })
 
 test('catch-up for long histories bounds the prefix and calls, then stops below threshold', async () => {

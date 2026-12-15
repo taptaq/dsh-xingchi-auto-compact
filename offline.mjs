@@ -217,3 +217,220 @@ async function checkSwitchRecovery(resets, enableBackup) {
 await checkSwitchRecovery(1,true)
 await checkSwitchRecovery(2,true)
 await checkSwitchRecovery(2,false)
+
+async function checkTurnLimitRecovery() {
+  const host = new Context()
+  const routes = []
+  class UpstreamFailureLLM extends Offline {
+    async *stream({provider,model,purpose}) {
+      routes.push({provider,model,purpose})
+      if (routes.length<=2) {
+        const failure = {code:'UNKNOWN',message:'upstream_error: Upstream request failed'}
+        yield {type:'finish',reason:{kind:'error',failure}}
+        return
+      }
+      yield {type:'text-delta',index:0,text:'Recovered checkpoint.'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  let storage, leave
+  try {
+    for (const name of ['dsh-session-data-persisted','dsh-session-store','dsh-session-projection','dsh-token-meter']) await host.plugin(mod(name).default)
+    await host.plugin(UpstreamFailureLLM)
+    await host.plugin(mod('dsh-compaction-basic').default)
+    await host.plugin(plugin,{})
+    storage = await host.sessionData.create(mod('dsh-session').buildSessionHeader('offline-turn-limit'))
+    const s = host.sessions.prepare(storage,{mode:'create'})
+    await storage.flush()
+    leave = host.sessions.enter(s)
+    host.sessions.announce(s)
+    const agent = {session:s}
+    const append = (type,payload) => s.append(type,payload,{surfaceOp:'append'})
+    s.append('turn/start',{turn:1})
+    append('system/message',{message:llm.createSystemMessage('offline')})
+    s.append('request/header',{header:{config:source}})
+    for (let step=1; step<=85; step++) {
+      const position = {turn:1,step}
+      const content = [{type:'text',text:`message ${step}`}]
+      s.append('step/start',position)
+      append('user/message',llm.createUserMessage({source:{kind:'user'},content}))
+      append('assistant/message',{...position,message:llm.createAssistantMessage({source,content})})
+      s.append('step/end',position)
+    }
+    const before = s.deriveMessages()
+    const position = {turn:1,step:86}
+    const proposal = {agent,...position,signal,modelSelection:source,messages:[]}
+    assert.equal(await host.waterfall('agent/pre-step',proposal,async ()=>'entered'),'entered')
+    const route = {...source,purpose:'compaction'}
+    assert.deepEqual(routes,[route,route])
+    assert.deepEqual(s.deriveMessages(),before)
+    assert.match(s.snapshotEvents().at(-1).data.error,/Upstream request failed/)
+
+    s.append('step/start',position)
+    const prompt = llm.createUserMessage({source:{kind:'user'},content:[{type:'text',text:'continue'}]})
+    append('user/message',prompt)
+    const failure = {code:'INVALID_REQUEST',message:'xingchiapi API error (400): {"code":"session_turn_limit_exceeded","message":"当前会话模型已回复100轮，达到上限。"}'}
+    let delegated = 0
+    const reject = () => host.waterfall('agent/request-error',{
+      agent,...position,provider:source.provider,failure,retryPolicy:undefined,signal
+    },async () => { delegated++ })
+    assert.deepEqual(await reject(),{kind:'retry'})
+    assert.equal(delegated,0)
+    assert.deepEqual(routes,[route,route,route])
+    assert.equal(s.surface.replaceGeneration,1)
+    assert.equal(s.deriveMessages()[1].source.kind,'compact-checkpoint')
+    assert.deepEqual(s.deriveMessages().slice(2),[...before.slice(-40),prompt])
+    assert.equal(await reject(),undefined)
+    assert.equal(delegated,1)
+    assert.equal(routes.length,3)
+    assert.equal(s.surface.replaceGeneration,1)
+    console.log('PASS: two upstream failures at 85, turn limit recovers once and retains the pending prompt')
+  } finally {
+    leave?.()
+    await storage?.close()
+    await host.fiber.dispose()
+  }
+}
+await checkTurnLimitRecovery()
+
+async function checkSmallBudgetSwitch() {
+  const host = new Context()
+  const target = {provider:'openminds',model:'gpt-6.1-sol'}
+  const routes = []
+  class BudgetLLM extends Offline {
+    async resolveModelInfo(provider,model) {
+      return provider===target.provider && model===target.model
+        ? {context:{contextWindow:128000},defaultMaxTokens:56000}
+        : {context:{contextWindow:500000}}
+    }
+    async *stream({provider,model,purpose}) {
+      routes.push({provider,model,purpose})
+      yield {type:'text-delta',index:0,text:'Small budget checkpoint.'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  let storage, leave
+  try {
+    for (const name of ['dsh-session-data-persisted','dsh-session-store','dsh-session-projection','dsh-token-meter']) await host.plugin(mod(name).default)
+    await host.plugin(BudgetLLM)
+    await host.plugin(mod('dsh-compaction-basic').default)
+    const config = host.compaction.config
+    const original = JSON.stringify(config)
+    assert.equal(72000-config.headroomTokens,6464)
+    assert.equal(Math.floor(72000*config.retainRatio),11520)
+    storage = await host.sessionData.create(mod('dsh-session').buildSessionHeader('offline-small-budget'))
+    const s = host.sessions.prepare(storage,{mode:'create'})
+    await storage.flush()
+    leave = host.sessions.enter(s)
+    host.sessions.announce(s)
+    const agent = {session:s}
+    const append = (type,payload) => s.append(type,payload,{surfaceOp:'append'})
+    s.append('turn/start',{turn:1})
+    append('system/message',{message:llm.createSystemMessage('offline')})
+    s.append('request/header',{header:{config:source}})
+    const switchModel = async step => {
+      const proposal = {agent,turn:1,step,signal,modelSelection:target,messages:[]}
+      assert.equal(await host.waterfall('agent/pre-step',proposal,async ()=>'entered'),'entered')
+      assert.equal(host.compaction.config,config)
+      assert.equal(JSON.stringify(host.compaction.config),original)
+    }
+    // Control: the same proposal fails under unmodified Basic, even with an empty history.
+    await assert.rejects(switchModel(1),{
+      code:'MODEL_SWITCH_COMPACTION_FAILED',message:/11520.*6464/
+    })
+    await host.plugin(plugin,{})
+    await switchModel(1)
+    assert.deepEqual(routes,[])
+    assert.equal(s.surface.replaceGeneration,0)
+    console.log('PASS: 72000 message budget permits short OpenMinds switch without changing Basic defaults')
+
+    for (let step=1; step<=10; step++) {
+      const position = {turn:1,step}
+      s.append('step/start',position)
+      const content = [{type:'text',text:'x'.repeat(32000)}]
+      append('user/message',llm.createUserMessage({source:{kind:'user'},content}))
+      append('assistant/message',{...position,message:llm.createAssistantMessage({source,content:[{type:'text',text:'ok'}]})})
+      s.append('step/end',position)
+    }
+    assert.ok(host.tokenMeter.measure(s).totalTokens>72000)
+    await switchModel(11)
+    assert.deepEqual(routes,[{...source,purpose:'compaction'}])
+    assert.equal(s.surface.replaceGeneration,1)
+    assert.equal(s.deriveMessages()[1].source.kind,'compact-checkpoint')
+    assert.ok(host.tokenMeter.measure(s).totalTokens<57600)
+    console.log('PASS: 72000 message budget still triggers real Basic compaction for long OpenMinds switches')
+  } finally {
+    leave?.()
+    await storage?.close()
+    await host.fiber.dispose()
+  }
+}
+await checkSmallBudgetSwitch()
+
+async function checkClientNotAllowedSwitch(ordinary403 = false) {
+  const host = new Context()
+  const target = {provider:'openminds',model:'gpt-6.1-sol'}
+  const routes = []
+  class ClientPolicyLLM extends Offline {
+    async *stream({provider,model,purpose}) {
+      routes.push({provider,model,purpose})
+      if (routes.length === 1) {
+        const code = ordinary403 ? 'invalid_api_key' : 'client_not_allowed'
+        throw Object.assign(Error(`xingchiapi API error (403): {"code":"${code}"}`),{status:403})
+      }
+      yield {type:'text-delta',index:0,text:'OpenMinds checkpoint.'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  let storage, leave
+  try {
+    for (const name of ['dsh-session-data-persisted','dsh-session-store','dsh-session-projection','dsh-token-meter']) await host.plugin(mod(name).default)
+    await host.plugin(ClientPolicyLLM)
+    await host.plugin(mod('dsh-compaction-basic').default)
+    await host.plugin(plugin,{})
+    const config = host.compaction.config
+    const original = JSON.stringify(config)
+    storage = await host.sessionData.create(mod('dsh-session').buildSessionHeader('offline-client-policy'))
+    const s = host.sessions.prepare(storage,{mode:'create'})
+    await storage.flush()
+    leave = host.sessions.enter(s)
+    host.sessions.announce(s)
+    const append = (type,payload) => s.append(type,payload,{surfaceOp:'append'})
+    s.append('turn/start',{turn:1})
+    append('system/message',{message:llm.createSystemMessage('offline')})
+    s.append('request/header',{header:{config:source}})
+    for (const step of [1,2]) {
+      const position = {turn:1,step}
+      s.append('step/start',position)
+      const content = [{type:'text',text:'x'.repeat(step===1 ? 150000 : 72000)}]
+      append('user/message',llm.createUserMessage({source:{kind:'user'},content}))
+      append('assistant/message',{...position,message:llm.createAssistantMessage({source,content:[{type:'text',text:'ok'}]})})
+      s.append('step/end',position)
+    }
+    const proposal = {agent:{session:s},turn:1,step:3,signal,modelSelection:target,messages:[]}
+    if (ordinary403) {
+      await assert.rejects(host.waterfall('agent/pre-step',proposal,async ()=>'entered'),/403/)
+      assert.deepEqual(routes,[{...source,purpose:'compaction'}])
+      assert.equal(s.surface.replaceGeneration,0)
+      assert.equal(JSON.stringify(host.compaction.config),original)
+      console.log('PASS: ordinary 403 stays on xingchiapi without cross-route retry')
+    } else {
+      assert.equal(await host.waterfall('agent/pre-step',proposal,async ()=>'entered'),'entered')
+      assert.deepEqual(routes,[{...source,purpose:'compaction'}, {...target,purpose:'compaction'}])
+      assert.equal(routes.length,2)
+      assert.equal(routes[1].provider,'openminds')
+      const summary = s.snapshotEvents().filter(e=>e.type==='compaction/summary').at(-1).data
+      assert.deepEqual({provider:summary.provider,model:summary.model},target)
+      assert.equal(s.surface.replaceGeneration,1)
+      assert.equal(s.deriveMessages()[1].source.kind,'compact-checkpoint')
+      assert.equal(JSON.stringify(host.compaction.config),original)
+      console.log('PASS: client_not_allowed switches Basic compaction once to OpenMinds')
+    }
+  } finally {
+    leave?.()
+    await storage?.close()
+    await host.fiber.dispose()
+  }
+}
+await checkClientNotAllowedSwitch()
+await checkClientNotAllowedSwitch(true)

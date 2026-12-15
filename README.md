@@ -4,8 +4,8 @@
 > npm: https://www.npmjs.com/package/dsh-xingchi-auto-compact
 >
 > ```sh
-> npm install dsh-xingchi-auto-compact@0.3.1
-> dsh plugin --profile <profile> add --save-exact dsh-xingchi-auto-compact@0.3.1
+> npm install dsh-xingchi-auto-compact@0.3.2
+> dsh plugin --profile <profile> add --save-exact dsh-xingchi-auto-compact@0.3.2
 > ```
 
 适用于 DSH `0.3.0-rc.1` 和内置 Basic。无需填写密钥或更改 Token 阈值。在插件管理器停用本插件即可停止按轮数触发，不影响 Basic；已经提交的摘要不会自动还原。
@@ -14,10 +14,12 @@
 
 0.3.1 修复了切换 OpenMinds 时的默认压缩预算冲突。摘要遇到 `upstream_error` 会原路重试一次。轮数压缩失败后，每新增 5 次有效回复再试，触顶时可紧急压缩。
 
-在 DSH 桌面端的 **插件 → 添加插件** 中输入 `dsh-xingchi-auto-compact@0.3.1` 安装。命令行 profile 可运行以下命令。
+0.3.2 切换摘要遇到 `403 client_not_allowed` 时，改用本次选定的目标模型重试一次；不伪装客户端标识、不改变全局 Basic 配置。
+
+在 DSH 桌面端的 **插件 → 添加插件** 中输入 `dsh-xingchi-auto-compact@0.3.2` 安装。命令行 profile 可运行以下命令。
 
 ```sh
-dsh plugin --profile <profile> add --save-exact dsh-xingchi-auto-compact@0.3.1
+dsh plugin --profile <profile> add --save-exact dsh-xingchi-auto-compact@0.3.2
 ```
 
 桌面端请从应用内插件管理页安装，以确保装入桌面正在使用的 profile。开发或离线测试时，也可以从本地包目录安装。

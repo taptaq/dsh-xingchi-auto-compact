@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { apply, Config, defaultProviders, inject } from './index.js'
 
 const chat = 'xingchiapi', vision = 'xingchiapi-vision'
@@ -78,6 +79,15 @@ function harness(session, impl, providerIds = defaultProviders) {
   return {run, limit, calls, warnings, infos, config, engine:ctx.compaction}
 }
 const replies = s => s.deriveMessages().filter(m => m.role === 'assistant').length
+
+test('Xingchi recovery is mounted inside the isolated standard compaction group', () => {
+  const patch = readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8')
+  for (const id of ['standard','chat','ptc','minimal','cordis']) {
+    assert.match(patch, new RegExp(`^- id: preset-${id}$`, 'm'))
+  }
+  assert.equal((patch.match(/name: dsh-xingchi-auto-compact/g) ?? []).length,6)
+  assert.equal((patch.match(/isolate:\n\s+compaction: true/g) ?? []).length,5)
+})
 
 test('only the exact provider ids are eligible; unrelated sessions need no history access', async () => {
   assert.deepEqual(inject,['compaction'])
@@ -366,6 +376,44 @@ test('a client_not_allowed summary gets one target-model retry during a switch',
   assert.deepEqual(config.modelPolicies,[])
   for(const dispose of disposers) dispose()
   assert.equal(engine.summarize,original)
+})
+
+test('a paused summary model follows the provider-suggested model, including manual compact', async()=>{
+  const s=sessionWith(2,{provider:'openminds'}), agent={session:s}, routes=[]
+  s.route.model='gpt-6.3-astra'
+  const config={auto:true,modelPolicies:[],summarizationProvider:'',summarizationModel:'',maxTokens:512}
+  const engine={constructor:{name:'BasicCompactionEngine'},config,async summarize(){
+    const policy=this.config.modelPolicies.find(p=>p.provider===s.route.provider&&p.model===s.route.model)
+    const route={provider:policy?.summarizationProvider||this.config.summarizationProvider||s.route.provider,
+      model:policy?.summarizationModel||this.config.summarizationModel||s.route.model}
+    routes.push(route)
+    if(routes.length===1) throw Object.assign(Error(
+      'openminds API error (400): {"code":"invalid_request_error","message":"gpt-6.3-astra 已暂停使用，恢复时间另行通知。请改用 gpt-6-astra (Codex 输入 /model 切换)。"}',
+    ),{status:400})
+    return route
+  }}
+  const disposers=[]
+  apply({compaction:engine,logger:{warn(){}},effect(fn){disposers.push(fn())},on(){}},Config({}))
+  assert.deepEqual(await engine.summarize({},agent),{provider:'openminds',model:'gpt-6-astra'})
+  assert.deepEqual(routes,[{provider:'openminds',model:'gpt-6.3-astra'},{provider:'openminds',model:'gpt-6-astra'}])
+  assert.deepEqual(config.modelPolicies,[])
+  for(const dispose of disposers) dispose()
+})
+
+test('paused-model recovery ignores providers outside the configured Xingchi routes', async()=>{
+  const s=sessionWith(2,{provider:'unrelated-provider'}), agent={session:s}, routes=[]
+  s.route.model='gpt-6.3-astra'
+  const config={auto:true,modelPolicies:[],summarizationProvider:'',summarizationModel:'',maxTokens:512}
+  const engine={constructor:{name:'BasicCompactionEngine'},config,async summarize(){
+    routes.push(s.route)
+    throw Object.assign(Error('gpt-6.3-astra is paused; please use gpt-6-astra'),{status:400})
+  }}
+  const disposers=[]
+  apply({compaction:engine,logger:{warn(){}},effect(fn){disposers.push(fn())},on(){}},Config({}))
+  await assert.rejects(engine.summarize({},agent),/paused/)
+  assert.equal(routes.length,1)
+  assert.deepEqual(config.modelPolicies,[])
+  for(const dispose of disposers) dispose()
 })
 
 test('switch fallback follows Basic default routing and requires a valid route switch', async()=>{

@@ -294,7 +294,8 @@ async function checkTurnLimitRecovery() {
 await checkTurnLimitRecovery()
 
 async function checkSmallBudgetSwitch() {
-  const host = new Context()
+  const root = new Context()
+  const host = root.isolate('compaction')
   const target = {provider:'openminds',model:'gpt-6.1-sol'}
   const routes = []
   class BudgetLLM extends Offline {
@@ -313,7 +314,10 @@ async function checkSmallBudgetSwitch() {
   try {
     for (const name of ['dsh-session-data-persisted','dsh-session-store','dsh-session-projection','dsh-token-meter']) await host.plugin(mod(name).default)
     await host.plugin(BudgetLLM)
+    await root.plugin(mod('dsh-compaction-basic').default)
+    await root.plugin(plugin,{})
     await host.plugin(mod('dsh-compaction-basic').default)
+    assert.notEqual(root.compaction,host.compaction)
     const config = host.compaction.config
     const original = JSON.stringify(config)
     assert.equal(72000-config.headroomTokens,6464)
@@ -334,7 +338,7 @@ async function checkSmallBudgetSwitch() {
       assert.equal(host.compaction.config,config)
       assert.equal(JSON.stringify(host.compaction.config),original)
     }
-    // Control: the same proposal fails under unmodified Basic, even with an empty history.
+    // Host-only recovery cannot reach the preset's isolated Basic instance.
     await assert.rejects(switchModel(1),{
       code:'MODEL_SWITCH_COMPACTION_FAILED',message:/11520.*6464/
     })
@@ -434,3 +438,58 @@ async function checkClientNotAllowedSwitch(ordinary403 = false) {
 }
 await checkClientNotAllowedSwitch()
 await checkClientNotAllowedSwitch(true)
+
+async function checkPausedModelManual() {
+  const host = new Context()
+  const paused = {provider:'openminds',model:'gpt-6.3-astra'}
+  const routes = []
+  class PausedModelLLM extends Offline {
+    async *stream({provider,model,purpose}) {
+      routes.push({provider,model,purpose})
+      if (routes.length === 1) throw Object.assign(Error(
+        'openminds API error (400): {"code":"invalid_request_error","message":"gpt-6.3-astra 已暂停使用，恢复时间另行通知。请改用 gpt-6-astra (Codex 输入 /model 切换)。"}',
+      ),{status:400})
+      yield {type:'text-delta',index:0,text:'Replacement model checkpoint.'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }
+  }
+  let storage, leave
+  try {
+    for (const name of ['dsh-session-data-persisted','dsh-session-store','dsh-session-projection','dsh-token-meter']) await host.plugin(mod(name).default)
+    await host.plugin(PausedModelLLM)
+    await host.plugin(mod('dsh-compaction-basic').default)
+    await host.plugin(plugin,{})
+    storage = await host.sessionData.create(mod('dsh-session').buildSessionHeader('offline-paused-model'))
+    const s = host.sessions.prepare(storage,{mode:'create'})
+    await storage.flush()
+    leave = host.sessions.enter(s)
+    host.sessions.announce(s)
+    const append = (type,payload) => s.append(type,payload,{surfaceOp:'append'})
+    s.append('turn/start',{turn:1})
+    append('system/message',{message:llm.createSystemMessage('offline')})
+    s.append('request/header',{header:{config:paused}})
+    for (let step=1; step<=3; step++) {
+      const position = {turn:1,step}
+      s.append('step/start',position)
+      append('user/message',llm.createUserMessage({source:{kind:'user'},content:[{type:'text',text:`question ${step} ${'context '.repeat(2000)}`}]}))
+      append('assistant/message',{...position,message:llm.createAssistantMessage({source:paused,content:[{type:'text',text:`answer ${step}`} ]})})
+      s.append('step/end',position)
+    }
+    s.append('turn/end',{turn:1,reason:{kind:'completed'}})
+    const agent = {session:s,runMaintenance:task=>task(signal)}
+    const result = await host.compaction.compactNow(agent,signal)
+    assert.ok(result)
+    assert.deepEqual(routes,[
+      {...paused,purpose:'compaction'},
+      {provider:'openminds',model:'gpt-6-astra',purpose:'compaction'},
+    ])
+    const summary = s.snapshotEvents().filter(e=>e.type==='compaction/summary').at(-1).data
+    assert.equal(summary.model,'gpt-6-astra')
+    console.log('PASS: manual /compact retries a provider-paused Basic summary model once using its recommendation')
+  } finally {
+    leave?.()
+    await storage?.close()
+    await host.fiber.dispose()
+  }
+}
+await checkPausedModelManual()

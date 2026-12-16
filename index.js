@@ -120,6 +120,46 @@ function clientNotAllowed(error) {
   return false
 }
 
+function suggestedReplacement(error) {
+  for (let i = 0; error && i < 5; i++, error = error.cause) {
+    const message = String(error.message ?? '')
+    const english = /\b([\w.-]+)\s+(?:is\s+)?paused\b[\s\S]{0,180}?\b(?:please use|use)\s+([\w.-]+)/i.exec(message)
+    const chinese = /([\w.-]+)\s*已暂停使用[\s\S]{0,100}?请改用\s*([\w.-]+)/i.exec(message)
+    const match = english ?? chinese
+    if (match) {
+      const paused = match[1].replace(/[.]+$/, '')
+      const replacement = match[2].replace(/[.]+$/, '')
+      if (paused !== replacement) return {paused, replacement}
+    }
+  }
+}
+
+function switchPausedSummaryModel(engine, agent, error, providers) {
+  const suggested = suggestedReplacement(error)
+  if (!suggested) return
+  const session = agent.session
+  const answerState = session.readonlyView().getState('compactionAnsweredRoute')
+  if (!answerState?.meta?.registered || answerState.error || answerState.meta.error) return
+  const answered = answerState.value
+  if (answered != null && (!answered.provider || !answered.model)) return
+  const header = session.requestHeader?.()?.config
+  const route = answered ?? header
+  if (!route?.provider || !route.model) return
+  const policies = engine.config.modelPolicies ?? []
+  const policy = policies.find(p => p.provider === route.provider && p.model === route.model)
+  const provider = policy?.summarizationProvider || engine.config.summarizationProvider || route.provider
+  const model = policy?.summarizationModel || engine.config.summarizationModel || route.model
+  if (!providers.has(provider)) return
+  if (model !== suggested.paused || model === suggested.replacement) return
+  const modelPolicies = policies.map(p => p.provider === route.provider && p.model === route.model
+    ? {...p, summarizationProvider:provider, summarizationModel:suggested.replacement}
+    : p)
+  if (!policy) modelPolicies.push({...route, summarizationProvider:provider, summarizationModel:suggested.replacement})
+  const local = Object.create(engine)
+  Object.defineProperty(local, 'config', {value:{...engine.config, modelPolicies}})
+  return local
+}
+
 function switchSummaryOwner(engine, agent, selection) {
   if (!selection?.provider || !selection?.model) return
   const session = agent.session
@@ -183,9 +223,14 @@ function installRecovery(ctx, providers, config, warn) {
     async function recover(input, agent, signal) {
       const run = () => original.call(this, input, agent, signal)
       const store = scope.getStore()
-      if (store?.agent !== agent) return run()
       try { return await run() } catch (error) {
         signal?.throwIfAborted()
+        const pausedFallback = switchPausedSummaryModel(this, agent, error, providers)
+        if (pausedFallback) {
+          warn('摘要模型已暂停，本次按服务方建议改用替代模型重试一次')
+          return original.call(pausedFallback, input, agent, signal)
+        }
+        if (store?.agent !== agent) throw error
         if (clientNotAllowed(error)) {
           const local = switchSummaryOwner(this, agent, store.modelSelection)
           if (local) {
